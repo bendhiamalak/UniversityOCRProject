@@ -1,0 +1,19 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+
+# ===== Virtual environment =====
+ocr_env/
+.env
+
+# ===== IDE =====
+.vscode/
+
+# ===== OCR / Outputs =====
+debug_images/
+output/
+*.log
+
+# ===== OS =====
+.DS_Store
+Thumbs.db
