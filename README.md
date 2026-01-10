@@ -82,7 +82,7 @@ Le système combine intelligemment les résultats de ces différentes méthodes 
 1. **Cloner le dépôt** :
 ```bash
 git clone https://github.com/bendhiamalak/UniversityOCRProject.git
-cd projetOCR
+cd UniversityOCRProject
 ```
 
 2. **Créer un environnement virtuel** :
