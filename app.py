@@ -1,75 +1,60 @@
 import streamlit as st
-import requests, json
+import requests
 from PIL import Image
 
-st.set_page_config(page_title="Invoice Parser 2026", layout="wide")
+API_URL = "http://127.0.0.1:8000/extract_hybrid"
 
-st.title("📄 Invoice Intelligent Parser")
-api_url = "http://127.0.0.1:8000/extract_hybrid"
+st.set_page_config(
+    page_title="Invoice OCR Extraction",
+    page_icon="📄",
+    layout="wide"
+)
 
-uploaded_file = st.file_uploader("Charger une facture (PNG, JPG)", type=["png", "jpg", "jpeg"])
+st.title("📄 Invoice OCR Extraction")
+st.write("Upload an invoice image and extract structured information.")
+
+uploaded_file = st.file_uploader(
+    "Upload invoice image",
+    type=["png", "jpg", "jpeg"]
+)
 
 if uploaded_file:
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("Aperçu du Document")
-        img = Image.open(uploaded_file)
-        # Correction pour Streamlit 2026
-        st.image(img, width='stretch')
+    col_left, col_right = st.columns([1, 1])
 
-    with col2:
-        st.subheader("Analyse et Extraction")
-        if st.button("Lancer l'extraction"):
-            with st.spinner("Analyse hybride en cours..."):
+    # ================= LEFT COLUMN (IMAGE) =================
+    with col_left:
+        image = Image.open(uploaded_file)
+        st.subheader("🖼 Invoice Preview")
+        st.image(image, width=450)
+
+    # ================= RIGHT COLUMN (FORM) =================
+    with col_right:
+        if st.button("🔍 Extract Information"):
+            with st.spinner("Processing invoice..."):
                 try:
-                    # Réinitialiser le pointeur du fichier
-                    uploaded_file.seek(0)
-                    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-                    
-                    # Timeout de 120 secondes pour les grandes images (PaddleOCR + Ollama peuvent être lents)
-                    r = requests.post(api_url, files=files, timeout=120)
-                    
-                    if r.status_code == 200:
-                        data = r.json()
-                        if data.get("status") == "success" and "final_result" in data:
-                            st.success("✅ Extraction réussie !")
-                            
-                            # Affichage des résultats dans un format plus lisible
-                            st.subheader("📋 Résultats extraits")
-                            result = data["final_result"]
-                            
-                            # Créer un tableau pour une meilleure présentation
-                            for key, value in result.items():
-                                if value:  # Afficher seulement les champs non vides
-                                    st.write(f"**{key.replace('_', ' ').title()}:** {value}")
-                            
-                            # JSON complet en expander
-                            with st.expander("📄 JSON complet"):
-                                st.json(result)
-                            
-                            # Détails de debug
-                            if "debug_info" in data:
-                                with st.expander("🔍 Détails des moteurs (Debug)"):
-                                    st.write("**Texte OCR (aperçu):**")
-                                    st.text(data["debug_info"].get("ocr_text_preview", ""))
-                                    st.write("**Sorties des moteurs:**")
-                                    st.json(data["debug_info"].get("engines_output", {}))
-                        elif data.get("status") == "error":
-                            st.error(f"❌ Erreur: {data.get('message', 'Erreur inconnue')}")
-                        else:
-                            st.error(f"⚠️ Structure de réponse incorrecte")
-                            st.json(data)
+                    response = requests.post(
+                        API_URL,
+                        files={"file": uploaded_file.getvalue()}
+                    )
+
+                    if response.status_code == 200:
+                        data = response.json()["final_result"]
+
+                        st.success("Extraction completed")
+
+                        st.subheader("📑 Extracted Information")
+
+                        st.text_input("Client Name", data.get("client_name", ""))
+                        st.text_input("Client Address", data.get("client_address", ""))
+                        st.text_input("Seller Name", data.get("seller_name", ""))
+                        st.text_input("Seller Address", data.get("seller_address", ""))
+                        st.text_input("Invoice Number", data.get("invoice_number", ""))
+                        st.text_input("Invoice Date", data.get("invoice_date", ""))
+                        st.text_input("Tax", data.get("tax", ""))
+                        st.text_input("Discount", data.get("discount", ""))
+                        st.text_input("Total Amount", data.get("total", ""))
+
                     else:
-                        try:
-                            error_data = r.json()
-                            st.error(f"❌ Erreur Serveur ({r.status_code}): {error_data.get('message', 'Erreur inconnue')}")
-                        except:
-                            st.error(f"❌ Erreur Serveur ({r.status_code}): {r.text}")
-                except requests.exceptions.ConnectionError:
-                    st.error("❌ Impossible de se connecter au serveur. Vérifiez que le back-end est démarré sur http://127.0.0.1:8000")
-                    st.info("💡 Pour démarrer le serveur, exécutez: `python api_hybride.py`")
-                except requests.exceptions.Timeout:
-                    st.error("⏱️ Timeout: Le traitement prend trop de temps. Essayez avec une image plus petite.")
+                        st.error("API Error")
                 except Exception as e:
-                    st.error(f"❌ Erreur: {str(e)}")
-                    st.exception(e)
+                    st.error(f"Connection error: {e}")

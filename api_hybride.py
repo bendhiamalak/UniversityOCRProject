@@ -5,210 +5,183 @@ import spacy
 import ollama
 import numpy as np
 from PIL import Image
-from paddleocr import PaddleOCR
+import easyocr
 from fastapi import FastAPI, File, UploadFile
-from collections import Counter
 import uvicorn
 
 # =========================================================
 # 1. INITIALISATION API
 # =========================================================
 
-app = FastAPI(title="Système OCR Hybride - Decision Voting")
+app = FastAPI(title="Système OCR Hybride - Invoice Extraction")
 
 # =========================================================
-# 2. INITIALISATION DES MOTEURS
+# 2. FONCTION DE PRÉTRAITEMENT
 # =========================================================
 
-# ---------- PaddleOCR (VERSION COMPATIBLE) ----------
-try:
-    ocr_engine = PaddleOCR(
-        use_textline_orientation=True,
-        lang='en'
-    )
-except Exception as e:
-    print("❌ Erreur initialisation PaddleOCR :", e)
-    raise
+def preprocess_image(img: Image.Image) -> Image.Image:
+    """
+    Redimensionne l'image pour que sa plus grande dimension soit 1600px
+    afin d'améliorer la précision de l'OCR.
+    """
+    max_size = 1600
+    w, h = img.size
+    scale = min(max_size / w, max_size / h, 1)
+    return img.resize((int(w * scale), int(h * scale)))
 
-# ---------- spaCy NER ----------
+# =========================================================
+# 3. INITIALISATION DES MOTEURS
+# =========================================================
+
+# EasyOCR (OCR)
+ocr_engine = easyocr.Reader(["en"])  # liste des langues disponibles, ici anglais
+
+# spaCy (NER)
 try:
     nlp = spacy.load("./output/model-last")
-except Exception:
-    print("⚠️ Modèle spaCy non trouvé dans ./output/model-last")
+    print("✅ Modèle spaCy chargé")
+except:
+    print("❌ Modèle spaCy introuvable")
     nlp = None
 
 # =========================================================
-# 3. FONCTIONS D'EXTRACTION
+# 4. OCR
 # =========================================================
 
-def extract_text_with_paddle(image_bytes: bytes) -> str:
-    """OCR → texte brut"""
+def extract_text_with_easyocr(image_bytes: bytes) -> str:
     img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    img_array = np.array(img)
+    img = preprocess_image(img)
 
-    result = ocr_engine.ocr(img_array)
+    # EasyOCR retourne une liste de tuples : [(bbox, texte, score), ...]
+    results = ocr_engine.readtext(np.array(img))
+    lines = [res[1] for res in results]
 
-    lines = []
-    if result and result[0]:
-        for line in result[0]:
-            lines.append(line[1][0])
+    text = re.sub(r"\s+", " ", " ".join(lines))
+    return text[:4000]
 
-    return " ".join(lines)
-
+# =========================================================
+# 5. REGEX
+# =========================================================
 
 def extract_regex(text: str) -> dict:
-    """Moteur Regex"""
-    results = {}
+    res = {}
 
-    date_match = re.search(r'(\d{2}[/-]\d{2}[/-]\d{4})', text)
-    inv_num_match = re.search(
-        r'(?:Invoice\s*(?:No\.|#)|No)[:\s]*([A-Z0-9-]+)',
-        text,
-        re.IGNORECASE
-    )
-    total_match = re.search(
-        r'(?:Total|Amount Due|Balance)[:\s]*([\d\s,.]+\d{2})',
-        text,
-        re.IGNORECASE
-    )
+    num = re.search(r"(Invoice|Facture)\s*(No|#|N°)?\s*[:\-]?\s*([A-Z0-9\-]+)", text, re.I)
+    date = re.search(r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}", text)
+    total = re.search(r"(Total|Amount Due|TTC)[^\d]{0,10}([\d\s,.]+)", text, re.I)
 
-    if date_match:
-        results["invoice_date"] = date_match.group(1)
+    if num:
+        res["invoice_number"] = num.group(3)
+    if date:
+        res["invoice_date"] = date.group()
+    if total:
+        res["total"] = total.group(2).replace(" ", "").replace(",", ".")
 
-    if inv_num_match:
-        results["invoice_number"] = inv_num_match.group(1)
+    return res
 
-    if total_match:
-        results["total"] = total_match.group(1).replace(" ", "")
-
-    return results
-
+# =========================================================
+# 6. NER (spaCy)
+# =========================================================
 
 def extract_ner(text: str) -> dict:
-    """Moteur spaCy NER"""
-    if nlp is None:
+    if not nlp:
         return {}
 
-    doc = nlp(text)
-
-    mapping = {
+    label_map = {
+        "CLIENT_NAME": "client_name",
+        "SELLER_NAME": "seller_name",
         "INVOICE_NUMBER": "invoice_number",
         "INVOICE_DATE": "invoice_date",
-        "SELLER_NAME": "seller_name",
-        "CLIENT_NAME": "client_name",
         "TOTAL_AMOUNT": "total"
     }
 
-    ner_results = {}
-    for ent in doc.ents:
-        if ent.label_ in mapping:
-            ner_results[mapping[ent.label_]] = ent.text
+    doc = nlp(text)
+    return {
+        label_map[ent.label_]: ent.text
+        for ent in doc.ents
+        if ent.label_ in label_map
+    }
 
-    return ner_results
+# =========================================================
+# 7. LLM (Qwen via Ollama)
+# =========================================================
 
-
-def extract_llm(image_bytes: bytes) -> dict:
-    """Moteur LLM (Ollama - Moondream)"""
-
-    prompt = """
-You are an intelligent invoice parser.
-Extract structured data from the invoice image and return ONLY valid JSON.
-
-Fields:
-- client_name
-- client_address
-- seller_name
-- seller_address
-- invoice_number
-- invoice_date (MM/DD/YYYY)
-- tax
-- discount
-- total
-
+def extract_llm(text: str) -> dict:
+    prompt = f"""
+Extract invoice information from the text below.
+Return valid JSON only.
 If a field is missing, return "".
-Do not add explanations.
+Do not invent values.
+
+TEXT:
+{text}
+
+JSON:
+{{
+  "client_name": "",
+  "client_address": "",
+  "seller_name": "",
+  "seller_address": "",
+  "invoice_number": "",
+  "invoice_date": "",
+  "tax": "",
+  "discount": "",
+  "total": ""
+}}
 """
 
     try:
-        response = ollama.generate(
-            model="moondream",
+        r = ollama.generate(
+            model="qwen2.5:3b",
             prompt=prompt,
-            images=[image_bytes],
             format="json"
         )
-        return json.loads(response["response"])
+        return json.loads(r["response"])
     except Exception as e:
-        print("⚠️ Erreur LLM :", e)
+        print("⚠️ LLM error:", e)
         return {}
 
 # =========================================================
-# 4. ENDPOINT API
+# 8. ENDPOINT
 # =========================================================
 
 @app.post("/extract_hybrid")
 async def extract_hybrid(file: UploadFile = File(...)):
+    image = await file.read()
+    text = extract_text_with_easyocr(image)
 
-    image_data = await file.read()
+    res_regex = extract_regex(text)
+    res_ner = extract_ner(text)
+    res_llm = extract_llm(text)
 
-    # --- OCR ---
-    clean_text = extract_text_with_paddle(image_data)
+    final = {}
 
-    # --- Engines ---
-    res_regex = extract_regex(clean_text)
-    res_ner = extract_ner(clean_text)
-    res_llm = extract_llm(image_data)
-
-    fields = [
-        "client_name",
-        "client_address",
-        "seller_name",
-        "seller_address",
+    # PRIORITÉ MÉTIER
+    for field in [
         "invoice_number",
         "invoice_date",
+        "total",
+        "client_name",
+        "seller_name",
+        "client_address",
+        "seller_address",
         "tax",
-        "discount",
-        "total"
-    ]
-
-    final_result = {}
-
-    for field in fields:
-        candidates = []
-
-        if field in res_regex and res_regex[field]:
-            candidates.append(res_regex[field])
-
-        if field in res_ner and res_ner[field]:
-            candidates.append(res_ner[field])
-
-        if field in res_llm and res_llm[field]:
-            candidates.append(str(res_llm[field]))
-
-        if not candidates:
-            final_result[field] = ""
-            continue
-
-        # Priorités intelligentes
-        if field in ["invoice_number", "invoice_date"] and field in res_regex:
-            final_result[field] = res_regex[field]
-        elif "address" in field and field in res_llm:
-            final_result[field] = res_llm[field]
-        else:
-            final_result[field] = Counter(candidates).most_common(1)[0][0]
+        "discount"
+    ]:
+        final[field] = (
+            res_regex.get(field)
+            or res_ner.get(field)
+            or res_llm.get(field, "")
+        )
 
     return {
         "status": "success",
-        "final_result": final_result,
-        "debug": {
-            "ocr_preview": clean_text[:500],
-            "regex": res_regex,
-            "ner": res_ner,
-            "llm": res_llm
-        }
+        "text_preview": text[:300],
+        "final_result": final
     }
 
 # =========================================================
-# 5. LANCEMENT
+# 9. RUN
 # =========================================================
 
 if __name__ == "__main__":
