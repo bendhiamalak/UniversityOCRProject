@@ -1,0 +1,49 @@
+version: '3.8'
+
+services:
+  # Service Ollama (nécessaire pour l'extraction LLM)
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama_ocr
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    # Télécharger le modèle Qwen au démarrage
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve &
+        sleep 5
+        ollama pull qwen2.5:3b
+        wait
+
+  # Service API FastAPI
+  api:
+    build: .
+    container_name: ocr_api
+    ports:
+      - "8000:8000"
+    depends_on:
+      - ollama
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    volumes:
+      - ./output:/app/output
+    command: ["uvicorn", "api_hybride:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  # Service Streamlit (interface web - optionnel)
+  streamlit:
+    build: .
+    container_name: ocr_streamlit
+    ports:
+      - "8501:8501"
+    depends_on:
+      - api
+    environment:
+      - API_URL=http://api:8000/extract_hybrid
+    command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+
+volumes:
+  ollama_data:
+
